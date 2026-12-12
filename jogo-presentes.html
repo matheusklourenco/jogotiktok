@@ -1,0 +1,950 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Batalha das Rosas - Live</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;
+    font-family:"Segoe UI","Noto Color Emoji","Apple Color Emoji",Roboto,Arial,sans-serif}
+  #stage{position:absolute;left:50%;top:50%;width:1080px;height:1920px;transform-origin:center center}
+  canvas{position:absolute;left:0;top:0;width:1080px;height:1920px;display:block}
+  .toolbar{position:absolute;left:36px;right:110px;top:22px;height:50px;display:flex;
+    justify-content:space-between;align-items:center;color:#fff;font-size:28px;font-weight:600;
+    text-shadow:0 2px 4px #000}
+  .toolbar.hidden{visibility:hidden}
+  #conn{display:flex;align-items:center;gap:10px}
+  #connDot{width:18px;height:18px;border-radius:50%;background:#9AA7B8;border:3px solid #fff}
+  #conn.on #connDot{background:#3DDC6B}
+  #conn.off #connDot{background:#FF6B6B}
+  #muteBtn{font:inherit;font-weight:700;color:#fff;background:rgba(0,0,0,.35);cursor:pointer;
+    border:3px solid #fff;border-radius:14px;padding:4px 20px}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="cv" width="1080" height="1920"></canvas>
+  <div class="toolbar" id="toolbar">
+    <div id="conn"><span id="connDot"></span><span id="connText">Conectando...</span></div>
+    <button id="muteBtn" type="button">Som: ligado</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  /* =====================================================================
+   * 1) CONFIGURACAO
+   *    ?ws=ws://host:porta  -> outro servidor     ?clean -> esconde a barra
+   *    ?demo                -> SIMULA presentes (apenas para TESTAR sozinho)
+   * ===================================================================== */
+  const params = new URLSearchParams(location.search);
+  const CONFIG = {
+    wsUrl: params.get("ws") || "ws://localhost:8080",
+    demo: params.has("demo"),
+    clean: params.has("clean"),
+    roundSeconds: 120,     // duracao maxima da rodada
+    winSeconds: 9,         // tempo da tela de vitoria
+    finalSeconds: 20,      // "reta final": presentes valem dobro
+    goalStart: 50,         // primeira meta de moedas
+    goalGrowth: 1.8,       // a cada meta, a proxima cresce assim
+    teams: [
+      { name: "TIME ROSA", emoji: "🌹", c1: "#FF6FAE", c2: "#C2185B" },
+      { name: "TIME AZUL", emoji: "💙", c1: "#5AB0FF", c2: "#1558B0" },
+    ],
+    cta: [
+      "Comente 1 = TIME ROSA   ou   2 = TIME AZUL",
+      "Mande uma ROSA e puxe a corda!",
+      "Curtidas e comentários dão força ao seu time",
+      "Presentes grandes puxam MUITO mais!",
+    ],
+  };
+
+  /* Catalogo de presentes: "value" = moedas por unidade (aproximado, ajuste a gosto).
+     Se o servidor enviar "value"/"coins"/"diamonds" no evento, ele tem prioridade. */
+  const GIFTS = [
+    { keys: ["rosa", "rose"],                          label: "Rosa",        emoji: "🌹", value: 1 },
+    { keys: ["tiktok"],                                label: "TikTok",      emoji: "🎵", value: 1 },
+    { keys: ["finger heart", "coracao de dedo", "coracao com os dedos"], label: "Coração", emoji: "💖", value: 5 },
+    { keys: ["coracao", "heart", "love"],              label: "Coração",     emoji: "❤️", value: 5 },
+    { keys: ["donut", "doughnut", "rosquinha", "rosca"], label: "Rosquinha", emoji: "🍩", value: 30 },
+    { keys: ["hand hearts", "maos"],                   label: "Mãos de Coração", emoji: "💞", value: 100 },
+    { keys: ["galaxy", "galaxia"],                     label: "Galáxia",     emoji: "🌠", value: 1000 },
+    { keys: ["lion", "leao"],                          label: "Leão",        emoji: "🦁", value: 29999 },
+    { keys: ["universe", "universo"],                  label: "Universo",    emoji: "🌌", value: 34999 },
+  ];
+
+  /* =====================================================================
+   * 2) UTILITARIOS
+   * ===================================================================== */
+  const W = 1080, H = 1920;
+  const FONT = '"Segoe UI","Noto Color Emoji","Apple Color Emoji","Segoe UI Emoji",Arial,sans-serif';
+  const norm = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
+  const easeOutBack = (t) => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); };
+  const cleanName = (n) => String(n || "Alguém").replace(/\s+/g, " ").trim().slice(0, 22) || "Alguém";
+
+  const cv = document.getElementById("cv");
+  const ctx = cv.getContext("2d");
+  const stage = document.getElementById("stage");
+  if (CONFIG.clean) document.getElementById("toolbar").classList.add("hidden");
+
+  function fit() {
+    const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+    stage.style.transform = `translate(-50%, -50%) scale(${s})`;
+  }
+  window.addEventListener("resize", fit);
+  fit();
+
+  function rr(x, y, w, h, r, target = ctx) {
+    r = Math.min(r, w / 2, h / 2);
+    target.beginPath();
+    target.moveTo(x + r, y);
+    target.arcTo(x + w, y, x + w, y + h, r);
+    target.arcTo(x + w, y + h, x, y + h, r);
+    target.arcTo(x, y + h, x, y, r);
+    target.arcTo(x, y, x + w, y, r);
+    target.closePath();
+  }
+  function text(str, x, y, size, color, o = {}, target = ctx) {
+    const { align = "center", weight = 800, stroke = null, sw = 8, alpha = 1, base = "middle" } = o;
+    target.font = `${weight} ${size}px ${FONT}`;
+    target.textAlign = align;
+    target.textBaseline = base;
+    target.globalAlpha = alpha;
+    if (stroke) { target.lineWidth = sw; target.strokeStyle = stroke; target.lineJoin = "round"; target.strokeText(str, x, y); }
+    target.fillStyle = color;
+    target.fillText(str, x, y);
+    target.globalAlpha = 1;
+  }
+  const fitTextCache = new Map();
+  function fitText(str, maxW, size, weight = 800) {
+    const key = `${weight}|${size}|${maxW}|${str}`;
+    const cached = fitTextCache.get(key);
+    if (cached !== undefined) return cached;
+    ctx.font = `${weight} ${size}px ${FONT}`;
+    let result = str;
+    if (ctx.measureText(str).width > maxW) {
+      while (result.length > 1 && ctx.measureText(result + "…").width > maxW) result = result.slice(0, -1);
+      result += "…";
+    }
+    if (fitTextCache.size >= 512) fitTextCache.delete(fitTextCache.keys().next().value);
+    fitTextCache.set(key, result);
+    return result;
+  }
+
+  /* =====================================================================
+   * 3) SONS (Web Audio API, sintetizados e suaves)
+   * ===================================================================== */
+  const Sound = (() => {
+    let ctxA = null, master = null, muted = false, lastSmall = 0;
+    try { muted = localStorage.getItem("batalha_muted") === "1"; } catch (_) {}
+
+    function ensure() {
+      if (!ctxA) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        ctxA = new AC();
+        master = ctxA.createGain();
+        master.gain.value = 0.55;
+        master.connect(ctxA.destination);
+      }
+      if (ctxA.state === "suspended") ctxA.resume().catch(() => {});
+      return ctxA;
+    }
+    function tone(freq, delay, dur, type, vol) {
+      if (!ctxA || ctxA.state !== "running") return;
+      const t = ctxA.currentTime + delay;
+      const osc = ctxA.createOscillator();
+      const g = ctxA.createGain();
+      osc.type = type || "sine";
+      osc.frequency.value = freq;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(vol, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(g); g.connect(master);
+      osc.start(t); osc.stop(t + dur + 0.05);
+    }
+    const run = (notes, step, dur, type, vol) => notes.forEach((f, i) => tone(f, i * step, dur, type, vol));
+
+    const SOUNDS = {
+      gift:   () => run([880, 1175, 1568], 0.07, 0.35, "triangle", 0.09),
+      big:    () => { run([523, 659, 784, 1047], 0.09, 0.5, "sine", 0.12); tone(1319, 0.4, 0.8, "sine", 0.10); },
+      mega:   () => { run([392, 523, 659, 784, 1047, 1319, 1568], 0.1, 0.6, "sine", 0.13);
+                      [523, 659, 784].forEach((f) => tone(f, 0.85, 1.3, "triangle", 0.07)); },
+      win:    () => run([523, 587, 659, 784, 880, 1047], 0.12, 0.5, "sine", 0.12),
+      goal:   () => { tone(1047, 0, 0.6, "sine", 0.12); tone(1568, 0.18, 0.8, "sine", 0.10); tone(2093, 0.4, 0.9, "sine", 0.07); },
+      join:   () => tone(620, 0, 0.12, "sine", 0.06),
+      follow: () => { tone(587, 0, 0.22, "sine", 0.10); tone(740, 0.10, 0.34, "sine", 0.10); },
+      final:  () => { tone(392, 0, 0.3, "triangle", 0.12); tone(523, 0.22, 0.5, "triangle", 0.12); },
+    };
+    return {
+      unlock() { ensure(); },
+      isRunning() { return !!ctxA && ctxA.state === "running"; },
+      isMuted() { return muted; },
+      setMuted(v) { muted = !!v; try { localStorage.setItem("batalha_muted", muted ? "1" : "0"); } catch (_) {} },
+      play(name) {
+        if (muted || !ensure()) return;
+        if (name === "gift" || name === "join") {      // evita sobreposicao excessiva
+          const n = performance.now();
+          if (n - lastSmall < 90) return;
+          lastSmall = n;
+        }
+        if (SOUNDS[name]) SOUNDS[name]();
+      },
+    };
+  })();
+
+  const muteBtn = document.getElementById("muteBtn");
+  function updateMuteButton() {
+    muteBtn.textContent = Sound.isMuted() ? "Som: desligado" : (Sound.isRunning() ? "Som: ligado" : "Som: toque aqui");
+  }
+  muteBtn.addEventListener("click", () => {
+    if (!Sound.isMuted() && !Sound.isRunning()) Sound.unlock();
+    else { Sound.setMuted(!Sound.isMuted()); if (!Sound.isMuted()) Sound.unlock(); }
+    setTimeout(updateMuteButton, 100);
+  });
+  ["pointerdown", "keydown"].forEach((ev) =>
+    window.addEventListener(ev, () => { Sound.unlock(); setTimeout(updateMuteButton, 100); }, { passive: true }));
+  setInterval(updateMuteButton, 1000);
+  updateMuteButton();
+
+  /* =====================================================================
+   * 4) ESTADO
+   * ===================================================================== */
+  const S = {
+    phase: "play",            // play | win
+    round: 1, roundEnd: 0, winEnd: 0, winner: -1, mvp: null, finalDone: false,
+    target: 0, pos: 0,        // -100..100  (positivo = TIME ROSA na frente)
+    pop: [0, 0],
+    users: new Map(),
+    members: [0, 0], top: [],
+    roundCoins: [0, 0],
+    combo: [{ n: 0, until: 0 }, { n: 0, until: 0 }],
+    sessionCoins: 0, goalPrev: 0, goalTarget: CONFIG.goalStart,
+    feed: [], queue: [], overlay: null,
+  };
+  let P = [];                 // particulas
+
+  function getUser(name) {
+    const key = name.toLowerCase();
+    let u = S.users.get(key);
+    if (!u) { u = { name, team: -1, coins: 0, roundCoins: 0, lastChat: 0 }; S.users.set(key, u); }
+    u.name = name;
+    return u;
+  }
+  let topCacheDirty = true;
+  function refreshCache() {
+    if (!topCacheDirty) return;
+    const top = [];
+    S.users.forEach((u) => {
+      if (u.coins <= 0) return;
+      const index = top.findIndex((entry) => u.coins > entry.coins);
+      if (index < 0) {
+        if (top.length < 3) top.push(u);
+      } else {
+        top.splice(index, 0, u);
+        if (top.length > 3) top.pop();
+      }
+    });
+    S.top = top;
+    topCacheDirty = false;
+  }
+  setInterval(refreshCache, 500);
+
+  function pushFeed(msg, color) {
+    S.feed.unshift({ msg, color: color || "#FFFFFF", born: Date.now(), y: undefined });
+    if (S.feed.length > 5) S.feed.pop();
+  }
+
+  /* =====================================================================
+   * 5) PARTICULAS
+   * ===================================================================== */
+  const CONF = ["#FF6FAE", "#5AB0FF", "#FFD23F", "#7CFFB2", "#C18CFF", "#FFFFFF"];
+  const addP = (p) => { if (P.length < 700) P.push(p); };
+
+  function rain(emoji, n, size) {
+    const s = size || [40, 76];
+    for (let i = 0; i < n; i++)
+      addP({ k: "emoji", e: emoji, x: rand(20, W - 20), y: -rand(40, 1100), vx: rand(-30, 30), vy: rand(220, 420),
+             g: 0, rot: rand(0, 6.28), vr: rand(-2, 2), s: rand(s[0], s[1]), life: 0, max: 30, rainy: true });
+  }
+  function confetti(n) {
+    for (let i = 0; i < n; i++)
+      addP({ k: "conf", x: rand(0, W), y: -rand(20, 500), vx: rand(-80, 80), vy: rand(150, 380), g: 40,
+             rot: rand(0, 6.28), vr: rand(-6, 6), w: rand(10, 20), h: rand(16, 30),
+             col: CONF[Math.floor(Math.random() * CONF.length)], life: 0, max: 30, rainy: true });
+  }
+  function burst(x, y, emoji, n) {
+    for (let i = 0; i < n; i++) {
+      const a = rand(0, Math.PI * 2), v = rand(200, 520);
+      addP({ k: "emoji", e: emoji, x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 200, g: 700,
+             rot: 0, vr: rand(-4, 4), s: rand(36, 60), life: 0, max: 1.5 });
+    }
+  }
+  function floatText(txt, x, y, col) {
+    addP({ k: "float", t: txt, x, y, vx: 0, vy: -90, g: 0, col, s: 56, life: 0, max: 1.7, rot: 0, vr: 0 });
+  }
+
+  /* =====================================================================
+   * 6) LOGICA DO JOGO
+   * ===================================================================== */
+  const heroX = (team) => (team === 0 ? 230 : 790) - S.pos * 0.9;
+
+  function newRound(now) {
+    S.round++; S.phase = "win" === S.phase ? "play" : S.phase;
+    S.target = 0; S.winner = -1; S.mvp = null; S.finalDone = false;
+    S.roundCoins = [0, 0];
+    S.combo = [{ n: 0, until: 0 }, { n: 0, until: 0 }];
+    S.users.forEach((u) => { u.roundCoins = 0; });
+    S.roundEnd = now + CONFIG.roundSeconds * 1000;
+  }
+
+  function endRound(w) {
+    if (S.phase !== "play") return;
+    const now = Date.now();
+    S.phase = "win"; S.winner = w; S.winEnd = now + CONFIG.winSeconds * 1000;
+    let best = null;
+    if (w >= 0) S.users.forEach((u) => { if (u.team === w && u.roundCoins > 0 && (!best || u.roundCoins > best.roundCoins)) best = u; });
+    S.mvp = best ? { name: best.name, coins: best.roundCoins } : null;
+    confetti(260);
+    Sound.play("win");
+  }
+
+  function push(team, amount) {
+    if (S.phase !== "play" || team < 0) return;
+    S.target = clamp(S.target + (team === 0 ? amount : -amount), -100, 100);
+    S.pop[team] = 1;
+    if (Math.abs(S.target) >= 100) endRound(team);
+  }
+
+  function setTeam(u, team, announce) {
+    if (u.team !== team) {
+      if (u.team >= 0) S.members[u.team]--;
+      S.members[team]++;
+    }
+    u.team = team;
+    if (announce) {
+      pushFeed(`${CONFIG.teams[team].emoji} ${u.name} entrou no ${CONFIG.teams[team].name}`, CONFIG.teams[team].c1);
+      Sound.play("join");
+    }
+  }
+  function autoTeam(u) {
+    const t = S.members[0] === S.members[1] ? (Math.random() < 0.5 ? 0 : 1) : (S.members[0] < S.members[1] ? 0 : 1);
+    setTeam(u, t, true);
+  }
+
+  function findGift(name) {
+    const n = norm(name);
+    return GIFTS.find((g) => g.keys.some((k) => n.includes(k))) || null;
+  }
+
+  function onGift(user, e) {
+    const now = Date.now();
+    const u = getUser(user);
+    if (u.team < 0) autoTeam(u);
+    const team = u.team;
+    const count = Math.max(1, parseInt(e.count || e.repeatCount || 1, 10) || 1);
+    const g = findGift(e.name || e.gift || e.giftName);
+    const label = g ? g.label : String(e.name || e.gift || e.giftName || "Presente");
+    const emoji = g ? g.emoji : "🎁";
+    const override = Number(e.value || e.coins || e.diamonds || e.diamondCount);
+    const unit = override > 0 ? override : (g ? g.value : 1);
+    const points = Math.max(1, Math.round(unit * count));
+    const tier = points >= 500 ? "mega" : points >= 30 ? "big" : "small";
+
+    u.coins += points; u.roundCoins += points;
+    topCacheDirty = true;
+    S.sessionCoins += points;
+
+    let pull = 0;
+    if (S.phase === "play") {
+      const c = S.combo[team];
+      c.n = now < c.until ? c.n + 1 : 1;
+      c.until = now + 6000;
+      const comboMult = 1 + Math.min(1, (c.n - 1) * 0.1);
+      const finalMult = S.roundEnd - now <= CONFIG.finalSeconds * 1000 ? 2 : 1;
+      pull = Math.min(70, 3 * Math.pow(points, 0.6)) * comboMult * finalMult;
+      S.roundCoins[team] += points;
+      push(team, pull);
+      floatText(`+${Math.round(pull)}`, heroX(team), 690, CONFIG.teams[team].c1);
+    }
+
+    const T = CONFIG.teams[team];
+    pushFeed(`${emoji} ${u.name} enviou ${count > 1 ? count + "x " : ""}${label}` + (pull ? `   +${Math.round(pull)} força` : ""), T.c1);
+    burst(48 + team * 476 + 223, 372, emoji, Math.min(14, 4 + points));
+
+    if (tier === "small") { rain(emoji, 6 + Math.min(10, count)); Sound.play("gift"); }
+    else {
+      rain(emoji, tier === "mega" ? 110 : 55, tier === "mega" ? [50, 100] : [40, 80]);
+      S.queue.push({ emoji, title: label.toUpperCase() + "!", sub: `${u.name} enviou ${count > 1 ? count + "x " : ""}${label}`,
+                     extra: `+${points} moedas para o ${T.name}`, dur: tier === "mega" ? 6 : 3.6, col: T.c1 });
+      Sound.play(tier === "mega" ? "mega" : "big");
+    }
+    checkGoal();
+  }
+
+  function checkGoal() {
+    while (S.sessionCoins >= S.goalTarget) {
+      S.goalPrev = S.goalTarget;
+      S.goalTarget = Math.ceil((S.goalTarget * CONFIG.goalGrowth) / 10) * 10;
+      S.queue.push({ emoji: "🎉", title: "META BATIDA!", sub: "Muito obrigado, galera!",
+                     extra: `Próxima meta: ${S.goalTarget} moedas`, dur: 4, col: "#FFD23F" });
+      confetti(140);
+      Sound.play("goal");
+    }
+  }
+
+  function onChat(user, txt) {
+    const n = norm(txt);
+    const team = /^(1|rosa|time rosa|equipe rosa)$/.test(n) ? 0 :
+      /^(2|azul|time azul|equipe azul)$/.test(n) ? 1 : -1;
+    let u = S.users.get(user.toLowerCase());
+    if (team >= 0) {
+      if (!u) u = getUser(user);
+      if (u.team !== team) setTeam(u, team, true);
+      return;
+    }
+    if (!u || u.team < 0) return;
+    const now = Date.now();
+    if (now - u.lastChat > 4000) { u.lastChat = now; push(u.team, 0.6); }
+  }
+  function onLike(user, count) {
+    const u = S.users.get(user.toLowerCase());
+    if (u && u.team >= 0) push(u.team, Math.min(3, count * 0.08));
+  }
+  function onFollow(user) {
+    const u = S.users.get(user.toLowerCase());
+    pushFeed(`💛 ${u ? u.name : user} começou a seguir. Bem-vindo(a)!`, "#FFD23F");
+    if (u && u.team >= 0) push(u.team, 3);
+    Sound.play("follow");
+  }
+
+  function handleEvent(e) {
+    if (typeof e === "string") e = { type: "chat", text: e };
+    if (!e || typeof e !== "object") return;
+    if (Array.isArray(e.events)) { e.events.forEach(handleEvent); return; }
+    const type = String(e.type || e.event || "").toLowerCase();
+    const user = cleanName(e.user || e.nickname || e.username || e.uniqueId);
+    const count = Math.max(1, parseInt(e.count || e.likeCount || e.repeatCount || 1, 10) || 1);
+    switch (type) {
+      case "chat": case "comment": case "message": onChat(user, e.text || e.comment || e.message); break;
+      case "like":   onLike(user, count); break;
+      case "gift":   onGift(user, e); break;
+      case "follow": onFollow(user); break;
+      case "share":  pushFeed(`🔁 ${user} compartilhou a live. Obrigado!`, "#7CFFB2"); break;
+      case "next":   if (S.phase === "play") endRound(S.target > 1 ? 0 : S.target < -1 ? 1 : -1); break;
+      case "reset":  S.users.clear(); S.members = [0, 0]; S.top = []; topCacheDirty = false;
+                     S.sessionCoins = 0; S.goalPrev = 0; S.goalTarget = CONFIG.goalStart; S.round = 0;
+                     S.phase = "win"; S.winEnd = 0; break;
+      case "mute":   Sound.setMuted(true); updateMuteButton(); break;
+      case "unmute": Sound.setMuted(false); updateMuteButton(); break;
+      default: break;
+    }
+  }
+
+  /* =====================================================================
+   * 7) ATUALIZACAO (por quadro)
+   * ===================================================================== */
+  function update(dt, now) {
+    S.pos += (S.target - S.pos) * (1 - Math.exp(-dt * 5));
+    S.pop = S.pop.map((v) => v * Math.exp(-dt * 4));
+
+    if (S.phase === "play") {
+      if (now >= S.roundEnd) endRound(S.target > 1 ? 0 : S.target < -1 ? 1 : -1);
+      else if (!S.finalDone && S.roundEnd - now <= CONFIG.finalSeconds * 1000) {
+        S.finalDone = true;
+        pushFeed("⏱ RETA FINAL! Presentes valem o DOBRO", "#FFD23F");
+        Sound.play("final");
+      }
+    } else if (S.phase === "win" && now >= S.winEnd) {
+      S.phase = "play";
+      newRound(now);
+    }
+
+    if (!S.overlay && S.queue.length && S.phase === "play") {
+      S.overlay = S.queue.shift();
+      S.overlay.born = now;
+    }
+
+    // feed
+    S.feed = S.feed.filter((it) => now - it.born < 9000);
+    S.feed.forEach((it, i) => {
+      const ty = 1135 + i * 64;
+      it.y = it.y === undefined ? ty : lerp(it.y, ty, 1 - Math.exp(-dt * 10));
+    });
+
+    // particulas
+    let alive = 0;
+    for (let i = 0; i < P.length; i++) {
+      const p = P[i];
+      p.life += dt;
+      p.vy += (p.g || 0) * dt;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      p.rot += (p.vr || 0) * dt;
+      if (p.life < p.max && p.y < H + 120) P[alive++] = p;
+    }
+    P.length = alive;
+  }
+
+  /* =====================================================================
+   * 8) DESENHO
+   * ===================================================================== */
+  const STARS = Array.from({ length: 46 }, () => ({ x: rand(0, W), y: rand(0, H), r: rand(1.5, 4), ph: rand(0, 6.28) }));
+
+  const BACKGROUND_LAYER = (() => {
+    const layer = document.createElement("canvas");
+    layer.width = W; layer.height = H;
+    const layerCtx = layer.getContext("2d");
+    const gradient = layerCtx.createLinearGradient(0, 0, 0, H);
+    gradient.addColorStop(0, "#2A0B4D");
+    gradient.addColorStop(0.5, "#0E1F52");
+    gradient.addColorStop(1, "#150A35");
+    layerCtx.fillStyle = gradient;
+    layerCtx.fillRect(0, 0, W, H);
+    return layer;
+  })();
+  const GLOW_RADIUS = 520;
+  function makeGlow(color) {
+    const diameter = GLOW_RADIUS * 2;
+    const layer = document.createElement("canvas");
+    layer.width = diameter; layer.height = diameter;
+    const layerCtx = layer.getContext("2d");
+    const gradient = layerCtx.createRadialGradient(GLOW_RADIUS, GLOW_RADIUS, 0, GLOW_RADIUS, GLOW_RADIUS, GLOW_RADIUS);
+    gradient.addColorStop(0, color);
+    gradient.addColorStop(1, "rgba(0,0,0,0)");
+    layerCtx.fillStyle = gradient;
+    layerCtx.fillRect(0, 0, diameter, diameter);
+    return layer;
+  }
+  const PINK_GLOW = makeGlow("rgba(255,95,162,.20)");
+  const BLUE_GLOW = makeGlow("rgba(80,160,255,.20)");
+
+  function drawBackground(t) {
+    ctx.drawImage(BACKGROUND_LAYER, 0, 0);
+    const pinkX = 200 + Math.sin(t * 0.3) * 60;
+    const pinkY = 700 + Math.cos(t * 0.25) * 80;
+    const blueX = 880 + Math.cos(t * 0.3) * 60;
+    const blueY = 900 + Math.sin(t * 0.22) * 80;
+    ctx.drawImage(PINK_GLOW, pinkX - GLOW_RADIUS, pinkY - GLOW_RADIUS);
+    ctx.drawImage(BLUE_GLOW, blueX - GLOW_RADIUS, blueY - GLOW_RADIUS);
+    ctx.fillStyle = "#fff";
+    for (const s of STARS) {
+      ctx.globalAlpha = 0.25 + 0.25 * Math.sin(t * 0.8 + s.ph);
+      ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.3); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawHeader(t, now) {
+    ctx.save();
+    ctx.translate(540, 150);
+    const sc = 1 + 0.015 * Math.sin(t * 2);
+    ctx.scale(sc, sc);
+    ctx.font = `900 80px ${FONT}`;
+    const gg = ctx.createLinearGradient(-300, -40, 300, 40);
+    gg.addColorStop(0, "#FFE680"); gg.addColorStop(0.5, "#FFB300"); gg.addColorStop(1, "#FFE680");
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.lineWidth = 12; ctx.lineJoin = "round"; ctx.strokeStyle = "#5A1A00";
+    ctx.strokeText("BATALHA DAS ROSAS", 0, 0);
+    ctx.fillStyle = gg; ctx.fillText("BATALHA DAS ROSAS", 0, 0);
+    ctx.restore();
+
+    const rem = S.phase === "play" ? Math.max(0, Math.ceil((S.roundEnd - now) / 1000)) : 0;
+    const mm = String(Math.floor(rem / 60)).padStart(2, "0"), ss = String(rem % 60).padStart(2, "0");
+    text(`RODADA ${S.round}   ·   ${mm}:${ss}`, 540, 218, 40, "#FFE9A8", { stroke: "rgba(0,0,0,.45)", sw: 6 });
+
+    const idx = Math.floor(t / 5) % CONFIG.cta.length, local = t % 5;
+    const a = clamp(Math.min(local / 0.5, (5 - local) / 0.5), 0, 1);
+    text(CONFIG.cta[idx], 540, 272 + (1 - a) * 14, 40, "#FFFFFF", { weight: 700, alpha: a, stroke: "rgba(0,0,0,.5)", sw: 6 });
+  }
+
+  function drawTeamCard(i, t, now) {
+    const T = CONFIG.teams[i], w = 446, h = 125, x = 48 + i * (w + 30), y = 310;
+    ctx.save();
+    ctx.translate(x + w / 2, y + h / 2);
+    const sc = 1 + S.pop[i] * 0.06;
+    ctx.scale(sc, sc);
+    ctx.translate(-w / 2, -h / 2);
+    const g = ctx.createLinearGradient(0, 0, w, h);
+    g.addColorStop(0, T.c1); g.addColorStop(1, T.c2);
+    rr(0, 0, w, h, 28); ctx.fillStyle = g; ctx.fill();
+    ctx.lineWidth = 5; ctx.strokeStyle = "rgba(255,255,255,.9)"; ctx.stroke();
+    const ahead = i === 0 ? S.pos : -S.pos;
+    if (ahead > 10 && S.phase === "play") {
+      ctx.lineWidth = 8; ctx.strokeStyle = `rgba(255,235,120,${0.5 + 0.25 * Math.sin(t * 2)})`;
+      rr(-6, -6, w + 12, h + 12, 34); ctx.stroke();
+    }
+    text(`${T.emoji} ${T.name}`, w / 2, 34, 42, "#fff", { stroke: "rgba(0,0,0,.35)", sw: 6 });
+    text(`${S.members[i]} jogadores · ${S.roundCoins[i]} moedas`, w / 2, 76, 28, "#fff", { weight: 700 });
+    const c = S.combo[i];
+    if (now < c.until && c.n > 1) text(`COMBO x${c.n}`, w / 2, 106, 32, "#FFF3A0", { stroke: "rgba(0,0,0,.4)", sw: 6 });
+    else text(`Comente ${i + 1} para entrar`, w / 2, 106, 26, "#fff", { weight: 600, alpha: 0.9 });
+    ctx.restore();
+  }
+
+  function drawHero(team, t) {
+    const dir = team === 0 ? 1 : -1, T = CONFIG.teams[team];
+    const x = heroX(team);
+    const baseY = 752 + Math.sin(t * 5 + team * 2) * 3 * (1 + Math.abs(S.pos) / 100);
+    const ahead = team === 0 ? S.pos : -S.pos;
+    const mood = ahead > 15 ? 1 : ahead < -15 ? -1 : 0;
+    const handX = x + dir * 92, handY = 806;
+
+    // braco e mao
+    ctx.lineCap = "round"; ctx.strokeStyle = T.c2; ctx.lineWidth = 22;
+    ctx.beginPath(); ctx.moveTo(x + dir * 40, baseY + 22); ctx.lineTo(handX, handY); ctx.stroke();
+    ctx.fillStyle = T.c1; ctx.beginPath(); ctx.arc(handX, handY, 17, 0, 6.3); ctx.fill();
+
+    // corpo
+    ctx.save();
+    ctx.translate(x, baseY + 78);
+    ctx.rotate(-dir * (0.12 + (mood < 0 ? 0.06 : 0)) + Math.sin(t * 4 + team) * 0.02);
+    const sc = 1 + S.pop[team] * 0.12;
+    ctx.scale(sc, sc);
+    ctx.fillStyle = "rgba(0,0,0,.35)";
+    const fo = Math.sin(t * 6 + team * 3) * 4;
+    ctx.beginPath(); ctx.ellipse(-26, -2 + fo, 18, 9, 0, 0, 6.3); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(26, -2 - fo, 18, 9, 0, 0, 6.3); ctx.fill();
+    const bg = ctx.createRadialGradient(-20, -110, 10, 0, -78, 90);
+    bg.addColorStop(0, T.c1); bg.addColorStop(1, T.c2);
+    ctx.fillStyle = bg; ctx.beginPath(); ctx.arc(0, -78, 78, 0, 6.3); ctx.fill();
+    ctx.lineWidth = 5; ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.stroke();
+    // olhos
+    ctx.fillStyle = "#fff";
+    ctx.beginPath(); ctx.arc(-28, -92, 17, 0, 6.3); ctx.arc(28, -92, 17, 0, 6.3); ctx.fill();
+    ctx.fillStyle = "#1A1A2E";
+    ctx.beginPath(); ctx.arc(-28 + dir * 6, -90, 8, 0, 6.3); ctx.arc(28 + dir * 6, -90, 8, 0, 6.3); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,.25)";
+    ctx.beginPath(); ctx.ellipse(-50, -62, 11, 7, 0, 0, 6.3); ctx.ellipse(50, -62, 11, 7, 0, 0, 6.3); ctx.fill();
+    // boca
+    ctx.strokeStyle = "#1A1A2E"; ctx.lineWidth = 6;
+    ctx.beginPath();
+    if (mood > 0) ctx.arc(0, -66, 22, 0.15 * Math.PI, 0.85 * Math.PI);
+    else if (mood < 0) ctx.arc(0, -36, 20, 1.15 * Math.PI, 1.85 * Math.PI);
+    else { ctx.moveTo(-14, -52); ctx.lineTo(14, -52); }
+    ctx.stroke();
+    // enfeite
+    text(T.emoji, 0, -162, 56, "#fff");
+    ctx.restore();
+  }
+
+  const ARENA_X = 48, ARENA_Y = 450, ARENA_W = 922, ARENA_H = 560;
+  const ARENA_BACKDROP = (() => {
+    const layer = document.createElement("canvas");
+    layer.width = ARENA_W; layer.height = ARENA_H;
+    const layerCtx = layer.getContext("2d");
+    layerCtx.save();
+    layerCtx.translate(-ARENA_X, -ARENA_Y);
+    rr(ARENA_X, ARENA_Y, ARENA_W, ARENA_H, 32, layerCtx);
+    layerCtx.clip();
+
+    const sky = layerCtx.createLinearGradient(0, ARENA_Y, 0, ARENA_Y + ARENA_H);
+    sky.addColorStop(0, "#4A2A9A"); sky.addColorStop(1, "#1F3C8F");
+    layerCtx.fillStyle = sky; layerCtx.fillRect(ARENA_X, ARENA_Y, ARENA_W, ARENA_H);
+    layerCtx.fillStyle = "rgba(255,111,174,.22)"; layerCtx.fillRect(ARENA_X, ARENA_Y, 162, ARENA_H);
+    layerCtx.fillStyle = "rgba(90,176,255,.22)"; layerCtx.fillRect(810, ARENA_Y, 160, ARENA_H);
+
+    const ground = layerCtx.createLinearGradient(0, 870, 0, 1010);
+    ground.addColorStop(0, "#37B56A"); ground.addColorStop(1, "#176B3B");
+    layerCtx.fillStyle = ground; layerCtx.fillRect(ARENA_X, 870, ARENA_W, 140);
+    layerCtx.fillStyle = "rgba(255,255,255,.12)";
+    for (let i = 0; i < 9; i++) layerCtx.fillRect(ARENA_X + i * 120, 905 + (i % 2) * 40, 70, 10);
+
+    layerCtx.setLineDash([14, 12]); layerCtx.lineWidth = 4; layerCtx.strokeStyle = "rgba(255,255,255,.7)";
+    [210, 810].forEach((x) => { layerCtx.beginPath(); layerCtx.moveTo(x, ARENA_Y + 60); layerCtx.lineTo(x, 870); layerCtx.stroke(); });
+    layerCtx.setLineDash([]); layerCtx.strokeStyle = "rgba(255,255,255,.45)"; layerCtx.lineWidth = 3;
+    layerCtx.beginPath(); layerCtx.moveTo(510, ARENA_Y + 90); layerCtx.lineTo(510, 870); layerCtx.stroke();
+    text("VITÓRIA", 129, ARENA_Y + 36, 26, "#fff", { stroke: "rgba(0,0,0,.4)", sw: 5 }, layerCtx);
+    text("VITÓRIA", 890, ARENA_Y + 36, 26, "#fff", { stroke: "rgba(0,0,0,.4)", sw: 5 }, layerCtx);
+    layerCtx.restore();
+    return layer;
+  })();
+
+  function drawArena(t) {
+    const ax = ARENA_X, ay = ARENA_Y, aw = ARENA_W, ah = ARENA_H;
+    ctx.save();
+    rr(ax, ay, aw, ah, 32); ctx.clip();
+    ctx.drawImage(ARENA_BACKDROP, ax, ay);
+
+    // corda
+    const xL = heroX(0) + 92, xR = heroX(1) - 92, yB = 806;
+    const sag = 14 + 8 * Math.sin(t * 2.5);
+    const ropeY = (x) => { const u = (x - xL) / (xR - xL); return yB + sag * 4 * u * (1 - u); };
+    ctx.lineCap = "round"; ctx.lineJoin = "round";
+    const path = () => {
+      ctx.beginPath();
+      for (let i = 0; i <= 40; i++) { const x = lerp(xL, xR, i / 40); const y = ropeY(x); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+    };
+    path(); ctx.lineWidth = 20; ctx.strokeStyle = "#7A4F22"; ctx.stroke();
+    path(); ctx.lineWidth = 13; ctx.strokeStyle = "#D9A866"; ctx.stroke();
+    path(); ctx.setLineDash([10, 16]); ctx.lineWidth = 13; ctx.strokeStyle = "#A3743A"; ctx.stroke(); ctx.setLineDash([]);
+
+    // heroi (corda fica entre os bracos)
+    drawHero(0, t); drawHero(1, t);
+
+    // nó + bandeira
+    const kx = clamp(510 - S.pos * 3, xL + 12, xR - 12), ky = ropeY(kx);
+    const sway = Math.sin(t * 3) * 6;
+    ctx.fillStyle = "#FFD23F"; ctx.strokeStyle = "#8A5A00"; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(kx, ky + 18); ctx.lineTo(kx + 54 + sway, ky + 46); ctx.lineTo(kx, ky + 74); ctx.closePath(); ctx.fill(); ctx.stroke();
+    rr(kx - 17, ky - 26, 34, 52, 10); ctx.fillStyle = "#E53935"; ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = "#7F1010"; ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawTugBar() {
+    const x = 48, y = 1030, w = 922, h = 46;
+    const pinkPct = (S.pos + 100) / 200;
+    ctx.save();
+    rr(x, y, w, h, 23); ctx.clip();
+    const gp = ctx.createLinearGradient(x, 0, x + w, 0);
+    gp.addColorStop(0, CONFIG.teams[0].c1); gp.addColorStop(1, CONFIG.teams[0].c2);
+    ctx.fillStyle = gp; ctx.fillRect(x, y, w * pinkPct, h);
+    const gb = ctx.createLinearGradient(x, 0, x + w, 0);
+    gb.addColorStop(0, CONFIG.teams[1].c2); gb.addColorStop(1, CONFIG.teams[1].c1);
+    ctx.fillStyle = gb; ctx.fillRect(x + w * pinkPct, y, w * (1 - pinkPct), h);
+    ctx.fillStyle = "#fff"; ctx.fillRect(x + w * pinkPct - 3, y, 6, h);
+    ctx.restore();
+    rr(x, y, w, h, 23); ctx.lineWidth = 4; ctx.strokeStyle = "#fff"; ctx.stroke();
+    text(`${Math.round(pinkPct * 100)}%`, x + 22, y + h / 2 + 1, 30, "#fff", { align: "left", stroke: "rgba(0,0,0,.45)", sw: 6 });
+    text(`${Math.round((1 - pinkPct) * 100)}%`, x + w - 22, y + h / 2 + 1, 30, "#fff", { align: "right", stroke: "rgba(0,0,0,.45)", sw: 6 });
+  }
+
+  function drawFinalBanner(t, now) {
+    if (S.phase !== "play" || S.roundEnd - now > CONFIG.finalSeconds * 1000) return;
+    ctx.globalAlpha = 0.88 + 0.1 * Math.sin(t * 2.5);
+    rr(120, 1092, 840, 50, 25); ctx.fillStyle = "#FFD23F"; ctx.fill();
+    ctx.globalAlpha = 1;
+    text("RETA FINAL!  PRESENTES VALEM DOBRO", 540, 1118, 32, "#4A1B00");
+  }
+
+  function drawFeed(now) {
+    S.feed.forEach((it) => {
+      const age = now - it.born, life = 9000;
+      const ox = -700 * (1 - easeOutCubic(clamp(age / 450, 0, 1)));
+      const a = clamp((life - age) / 700, 0, 1);
+      const y = it.y === undefined ? 1135 : it.y;
+      ctx.globalAlpha = a;
+      rr(48 + ox, y, 922, 56, 16); ctx.fillStyle = "rgba(0,0,0,.45)"; ctx.fill();
+      ctx.fillStyle = it.color; ctx.fillRect(48 + ox + 6, y + 8, 8, 40);
+      ctx.globalAlpha = 1;
+      text(fitText(it.msg, 860, 30, 700), 48 + ox + 30, y + 29, 30, "#fff", { align: "left", weight: 700, alpha: a });
+    });
+  }
+
+  function drawGoal(t) {
+    const f = clamp((S.sessionCoins - S.goalPrev) / Math.max(1, S.goalTarget - S.goalPrev), 0, 1);
+    text("META DE PRESENTES", 48, 1488, 32, "#FFE9A8", { align: "left", stroke: "rgba(0,0,0,.45)", sw: 6 });
+    text(`${S.sessionCoins} / ${S.goalTarget} moedas`, 970, 1488, 32, "#fff", { align: "right", stroke: "rgba(0,0,0,.45)", sw: 6 });
+    const x = 48, y = 1512, w = 922, h = 40;
+    rr(x, y, w, h, 20); ctx.fillStyle = "rgba(0,0,0,.5)"; ctx.fill();
+    if (f > 0.01) {
+      ctx.save(); rr(x, y, w, h, 20); ctx.clip();
+      const g = ctx.createLinearGradient(x, 0, x + w * f, 0);
+      g.addColorStop(0, "#FFB300"); g.addColorStop(1, "#FFE680");
+      ctx.fillStyle = g; ctx.fillRect(x, y, w * f, h);
+      const sx = x + ((t * 120) % (w + 200)) - 100;           // brilho lento
+      const sh = ctx.createLinearGradient(sx - 60, 0, sx + 60, 0);
+      sh.addColorStop(0, "rgba(255,255,255,0)"); sh.addColorStop(0.5, "rgba(255,255,255,.35)"); sh.addColorStop(1, "rgba(255,255,255,0)");
+      ctx.fillStyle = sh; ctx.fillRect(x, y, w * f, h);
+      ctx.restore();
+    }
+    rr(x, y, w, h, 20); ctx.lineWidth = 4; ctx.strokeStyle = "#fff"; ctx.stroke();
+  }
+
+  function drawTop() {
+    text("TOP APOIADORES", 48, 1590, 28, "#FFE9A8", { align: "left", stroke: "rgba(0,0,0,.45)", sw: 5 });
+    const medals = ["🥇", "🥈", "🥉"];
+    for (let i = 0; i < 3; i++) {
+      const x = 48 + i * 316, y = 1610, w = 290, h = 72;
+      rr(x, y, w, h, 18); ctx.fillStyle = "rgba(0,0,0,.45)"; ctx.fill();
+      ctx.lineWidth = 3; ctx.strokeStyle = "rgba(255,255,255,.6)"; ctx.stroke();
+      const u = S.top[i];
+      text(medals[i], x + 38, y + h / 2 + 2, 40, "#fff");
+      if (u) {
+        text(fitText(u.name, 170, 28, 700), x + 72, y + 24, 28, "#fff", { align: "left", weight: 700 });
+        text(`${u.coins} moedas`, x + 72, y + 54, 24, "#FFD23F", { align: "left", weight: 700 });
+      } else {
+        text("aguardando...", x + 72, y + h / 2, 24, "#B8C4E0", { align: "left", weight: 600 });
+      }
+    }
+  }
+
+  const particleSpriteCache = new Map();
+  function getParticleSprite(emoji, particleSize) {
+    const size = Math.max(4, Math.round(particleSize / 4) * 4);
+    const key = `${emoji}|${size}`;
+    let sprite = particleSpriteCache.get(key);
+    if (sprite) return sprite;
+
+    ctx.font = `${size}px ${FONT}`;
+    const metrics = ctx.measureText(emoji);
+    const width = Math.ceil(metrics.width + 12);
+    const height = Math.ceil(size * 1.5 + 12);
+    const canvas = document.createElement("canvas");
+    canvas.width = width; canvas.height = height;
+    const spriteCtx = canvas.getContext("2d");
+    spriteCtx.font = `${size}px ${FONT}`;
+    spriteCtx.textAlign = "center";
+    spriteCtx.textBaseline = "middle";
+    spriteCtx.fillStyle = "#fff";
+    spriteCtx.fillText(emoji, width / 2, height / 2);
+    sprite = { canvas, width, height };
+
+    if (particleSpriteCache.size >= 128) particleSpriteCache.delete(particleSpriteCache.keys().next().value);
+    particleSpriteCache.set(key, sprite);
+    return sprite;
+  }
+
+  function drawParticles() {
+    for (const p of P) {
+      if (p.y < -80) continue;
+      const a = p.rainy ? 1 : clamp((p.max - p.life) / 0.5, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot || 0);
+      if (p.k === "emoji") {
+        const sprite = getParticleSprite(p.e, p.s);
+        ctx.drawImage(sprite.canvas, -sprite.width / 2, -sprite.height / 2);
+      }
+      else if (p.k === "conf") { ctx.fillStyle = p.col; ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h); }
+      else if (p.k === "float") { ctx.rotate(-(p.rot || 0)); text(p.t, 0, 0, p.s, p.col, { stroke: "rgba(0,0,0,.6)", sw: 10 }); }
+      ctx.restore();
+    }
+  }
+
+  function drawOverlay(now, t) {
+    const o = S.overlay;
+    if (!o) return;
+    const age = (now - o.born) / 1000;
+    if (age > o.dur) { S.overlay = null; return; }
+    const a = clamp(Math.min(age / 0.5, (o.dur - age) / 0.6), 0, 1);
+    ctx.fillStyle = `rgba(12,0,35,${0.5 * a})`;
+    ctx.fillRect(0, 0, W, H);
+    const sc = easeOutBack(clamp(age / 0.7, 0, 1));
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.translate(540, 700 + Math.sin(t * 2) * 8);
+    ctx.scale(sc, sc);
+    ctx.shadowColor = o.col; ctx.shadowBlur = 40;
+    text(o.emoji, 0, 0, 280, "#fff");
+    ctx.shadowBlur = 0;
+    text(o.title, 0, 220, 96, "#FFE680", { stroke: "#5A1A00", sw: 14 });
+    text(fitText(o.sub, 900, 48, 800), 0, 310, 48, "#fff", { stroke: "rgba(0,0,0,.6)", sw: 8 });
+    text(fitText(o.extra, 900, 40, 700), 0, 370, 40, o.col, { stroke: "rgba(0,0,0,.6)", sw: 8 });
+    ctx.restore();
+  }
+
+  function drawWin(now, t) {
+    if (S.phase !== "win") return;
+    const age = clamp(1 - (S.winEnd - now) / (CONFIG.winSeconds * 1000), 0, 1) * CONFIG.winSeconds;
+    const a = clamp(Math.min(age / 0.5, (CONFIG.winSeconds - age) / 0.5), 0, 1);
+    ctx.fillStyle = `rgba(12,0,35,${0.55 * a})`;
+    ctx.fillRect(0, 0, W, H);
+    const sc = easeOutBack(clamp(age / 0.7, 0, 1));
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.translate(540, 760);
+    ctx.scale(sc, sc);
+    if (S.winner >= 0) {
+      const T = CONFIG.teams[S.winner];
+      ctx.shadowColor = T.c1; ctx.shadowBlur = 40;
+      text("🏆", 0, -40 + Math.sin(t * 2) * 8, 280, "#fff");
+      ctx.shadowBlur = 0;
+      text(`${T.name}`, 0, 160, 92, T.c1, { stroke: "#12002E", sw: 16 });
+      text("VENCEU A RODADA!", 0, 250, 64, "#FFE680", { stroke: "#5A1A00", sw: 12 });
+      text(S.mvp ? `Destaque: ${fitText(S.mvp.name, 520, 44)}  (${S.mvp.coins} moedas)` : "Obrigado por jogarem!", 0, 330, 44, "#fff", { stroke: "rgba(0,0,0,.6)", sw: 8 });
+    } else {
+      text("EMPATE!", 0, 60, 120, "#FFE680", { stroke: "#5A1A00", sw: 16 });
+    }
+    const left = Math.max(0, Math.ceil((S.winEnd - now) / 1000));
+    text(`Nova rodada em ${left}s`, 0, 410, 40, "#C9D6FF", { weight: 700 });
+    ctx.restore();
+  }
+
+  function draw(t, now) {
+    drawBackground(t);
+    drawHeader(t, now);
+    drawTeamCard(0, t, now); drawTeamCard(1, t, now);
+    drawArena(t);
+    drawTugBar();
+    drawFinalBanner(t, now);
+    drawFeed(now);
+    drawGoal(t);
+    drawTop();
+    drawParticles();
+    drawOverlay(now, t);
+    drawWin(now, t);
+  }
+
+  /* =====================================================================
+   * 9) WEBSOCKET (conexao automatica com reconexao)
+   * ===================================================================== */
+  const connEl = document.getElementById("conn"), connText = document.getElementById("connText");
+  let ws = null, retries = 0, retryTimer = null;
+  function setConn(s) {
+    connEl.className = s === "on" ? "on" : s === "off" ? "off" : "";
+    connText.textContent = s === "on" ? "Conectado ao servidor" : s === "off" ? "Sem conexão, tentando de novo" : "Conectando...";
+  }
+  function scheduleRetry() {
+    if (retryTimer) return;
+    retryTimer = setTimeout(() => { retryTimer = null; connect(); }, Math.min(1000 * ++retries, 5000));
+  }
+  function connect() {
+    setConn("connecting");
+    try { ws = new WebSocket(CONFIG.wsUrl); } catch (_) { setConn("off"); scheduleRetry(); return; }
+    ws.onopen = () => { retries = 0; setConn("on"); };
+    ws.onmessage = (m) => { let d = m.data; try { d = JSON.parse(d); } catch (_) {} handleEvent(d); };
+    ws.onerror = () => { try { ws.close(); } catch (_) {} };
+    ws.onclose = () => { setConn("off"); scheduleRetry(); };
+  }
+
+  /* =====================================================================
+   * 10) MODO DEMO (?demo) - somente para testar sozinho, NAO use ao vivo
+   * ===================================================================== */
+  function startDemo() {
+    const nomes = ["Maria", "José", "Ana", "Carlos", "Lúcia", "Antônio", "Helena", "Paulo", "Rosa", "João", "Marta", "Sérgio"];
+    const pick = () => nomes[Math.floor(Math.random() * nomes.length)];
+    nomes.forEach((n, i) => setTimeout(() => handleEvent({ type: "chat", user: n, text: String(1 + (i % 2)) }), 300 + i * 150));
+    setInterval(() => handleEvent({ type: "chat", user: pick(), text: "oi" }), 700);
+    setInterval(() => handleEvent({ type: "like", user: pick(), count: 10 }), 900);
+    setInterval(() => handleEvent({ type: "gift", user: pick(), name: "Rosa", count: 1 + Math.floor(Math.random() * 3) }), 2500);
+    setInterval(() => handleEvent({ type: "gift", user: pick(), name: "Coração" }), 9000);
+    setInterval(() => handleEvent({ type: "gift", user: pick(), name: "Rosquinha" }), 20000);
+    setInterval(() => handleEvent({ type: "gift", user: pick(), name: "Leão" }), 60000);
+  }
+  window.addEventListener("keydown", (ev) => {
+    const k = ev.key.toLowerCase();
+    if (k === "m") { Sound.setMuted(!Sound.isMuted()); Sound.unlock(); updateMuteButton(); return; }
+    if (!CONFIG.demo) return;
+    const map = { r: "Rosa", h: "Coração", d: "Rosquinha", g: "Galáxia", l: "Leão", u: "Universo" };
+    if (map[k]) handleEvent({ type: "gift", user: "Teste", name: map[k] });
+    if (k === "1" || k === "2") handleEvent({ type: "chat", user: "Teste", text: k });
+    if (k === "n") handleEvent({ type: "next" });
+  });
+
+  /* =====================================================================
+   * 11) INICIO
+   * ===================================================================== */
+  S.roundEnd = Date.now() + CONFIG.roundSeconds * 1000;
+  let last = performance.now();
+  function frame(ts) {
+    const dt = Math.min(0.05, (ts - last) / 1000);
+    last = ts;
+    const now = Date.now();
+    update(dt, now);
+    draw(ts / 1000, now);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  connect();
+  if (CONFIG.demo) startDemo();
+})();
+</script>
+</body>
+</html>

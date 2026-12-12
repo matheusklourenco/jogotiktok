@@ -1,0 +1,17 @@
+{
+  "dependencies": {
+    "tiktok-live-connector": "^2.6.0",
+    "ws": "^8.23.2"
+  },
+  "name": "jogotiktok",
+  "version": "1.0.0",
+  "description": "",
+  "main": "server-presentes.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs"
+}
